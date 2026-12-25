@@ -6,6 +6,17 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-25 - built against Tamp 1.21.2
+
+### Changed
+
+- Built against Tamp 1.21.2 (was 1.21.0) and Microsoft.SourceLink.GitHub 11.0.101. No change to the API or to what the packages do.
+
+### Fixed
+
+- The README named target frameworks that are out of support.
+
+
 ## [0.5.0] - 2026-11-20 - .NET 11 in, .NET 8 and .NET 9 out
 
 ### Changed
