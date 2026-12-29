@@ -10,7 +10,8 @@ namespace Tamp.EFCore.V10;
 public enum TenantFailureMode
 {
     /// <summary>
-    /// Stop at the first failure; mark remaining tenants as <see cref="MigrationOutcome.Skipped"/>;
+    /// Stop at the first failure; mark tenants that had not started as <see cref="MigrationOutcome.Skipped"/>;
+    /// kill the bundles that are running and mark them <see cref="MigrationOutcome.Cancelled"/>;
     /// throw <see cref="MigrationFanoutException"/> at the end. The fastest signal when one bad
     /// tenant means the rest are wasted work (shared schema invariants, for instance).
     /// </summary>
@@ -108,8 +109,10 @@ public sealed class MigrationBundlePlan
     /// Set this to skip retries on permanent errors (bad password, missing extension, etc.).</param>
     /// <param name="progressWriter">If supplied, the fan-out writes one progress line per tenant completion.</param>
     /// <param name="verbose">Pass <c>--verbose</c> through to the bundle invocation.</param>
-    /// <param name="cancellationToken">Cooperative cancellation; all running tenants are cancelled and the
-    /// partial result is returned (rather than throwing) when this fires.</param>
+    /// <param name="cancellationToken">Cancellation. Once the bundle is built, the bundles that are running are killed
+    /// and marked <see cref="MigrationOutcome.Cancelled"/>, tenants that had not started are marked
+    /// <see cref="MigrationOutcome.Skipped"/>, and the partial result is returned rather than throwing. The build of
+    /// the bundle itself is not interrupted by this token; it runs to its end first.</param>
     /// <returns>The aggregate result. Throws <see cref="MigrationFanoutException"/> if
     /// <paramref name="onFailure"/> is <see cref="TenantFailureMode.FailFast"/> or
     /// <see cref="TenantFailureMode.LogAndContinue"/> and any tenant failed.</returns>

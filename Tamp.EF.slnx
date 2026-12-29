@@ -17,6 +17,7 @@
     <Project Path="samples/SampleEfApp/SampleEfApp.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/BundleStandIn/BundleStandIn.csproj" />
     <Project Path="tests/Tamp.EFCore.V8.Tests/Tamp.EFCore.V8.Tests.csproj" />
     <Project Path="tests/Tamp.EFCore.V9.Tests/Tamp.EFCore.V9.Tests.csproj" />
     <Project Path="tests/Tamp.EFCore.V10.Tests/Tamp.EFCore.V10.Tests.csproj" />

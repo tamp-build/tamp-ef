@@ -73,14 +73,24 @@ public enum MigrationOutcome
     Failed,
     /// <summary>Bundle ran longer than the per-target timeout and was killed.</summary>
     TimedOut,
-    /// <summary>Fail-fast tripped on a previous target — this one never ran.</summary>
+    /// <summary>This one never ran: fail-fast tripped on another target, or the caller cancelled, before its bundle was started.</summary>
     Skipped,
+    /// <summary>
+    /// The bundle was running when fail-fast tripped on another target or the caller cancelled, and was killed.
+    /// Some of its pending migrations may have been applied; run the bundle again to complete them. Not counted in
+    /// <see cref="MigrationFanoutResult.AnyFailures"/>.
+    /// </summary>
+    Cancelled,
 }
 
 /// <summary>Mode for handling per-target failures in the fan-out.</summary>
 public enum FanoutMode
 {
-    /// <summary>On first failure, cancel remaining targets and return — they're marked <see cref="MigrationOutcome.Skipped"/>.</summary>
+    /// <summary>
+    /// On first failure, start nothing more and return. Targets that had not started are marked
+    /// <see cref="MigrationOutcome.Skipped"/>; bundles that were running (concurrency above 1) are killed and marked
+    /// <see cref="MigrationOutcome.Cancelled"/>.
+    /// </summary>
     FailFast,
     /// <summary>Run every target regardless of failures; the result aggregates all outcomes.</summary>
     ContinueOnError,
@@ -108,9 +118,14 @@ public sealed record MigrationFanoutResult(
     public int SucceededCount => PerTarget.Count(r => r.Outcome == MigrationOutcome.Succeeded);
     public int FailedCount => PerTarget.Count(r => r.Outcome == MigrationOutcome.Failed);
     public int TimedOutCount => PerTarget.Count(r => r.Outcome == MigrationOutcome.TimedOut);
+    /// <summary>Targets that never ran.</summary>
     public int SkippedCount => PerTarget.Count(r => r.Outcome == MigrationOutcome.Skipped);
+    /// <summary>Targets whose bundle was killed while it ran, because the caller cancelled or fail-fast tripped.</summary>
+    public int CancelledCount => PerTarget.Count(r => r.Outcome == MigrationOutcome.Cancelled);
+    /// <summary>Whether any target failed or timed out. Skipped and cancelled targets do not count.</summary>
     public bool AnyFailures => FailedCount + TimedOutCount > 0;
-    public IReadOnlyList<MigrationTargetResult> Failures => PerTarget.Where(r => !r.IsSuccess && r.Outcome != MigrationOutcome.Skipped).ToList();
+    /// <summary>The targets that failed or timed out.</summary>
+    public IReadOnlyList<MigrationTargetResult> Failures => PerTarget.Where(r => r.Outcome is MigrationOutcome.Failed or MigrationOutcome.TimedOut).ToList();
 }
 
 /// <summary>Thrown by <see cref="EFCoreMigrationFanout.RunAndThrowOnFailureAsync"/> when any target failed or timed out.</summary>
@@ -127,7 +142,10 @@ public sealed class MigrationFanoutException : Exception
     {
         var failureCount = result.FailedCount + result.TimedOutCount;
         var names = string.Join(", ", result.Failures.Select(f => $"{f.Target.Name}({f.Outcome})"));
-        return System.FormattableString.Invariant($"Migration fan-out had {failureCount} failure(s): {names}");
+        var message = System.FormattableString.Invariant($"Migration fan-out had {failureCount} failure(s): {names}");
+        if (result.CancelledCount == 0) return message;
+        var cancelled = string.Join(", ", result.PerTarget.Where(r => r.Outcome == MigrationOutcome.Cancelled).Select(r => r.Target.Name));
+        return message + System.FormattableString.Invariant($"; {result.CancelledCount} killed while running: {cancelled}");
     }
 }
 
@@ -174,10 +192,28 @@ public interface IBundleInvoker
 }
 
 /// <summary>Raw result of a single bundle invocation, before fan-out-level retry / outcome classification.</summary>
-public sealed record BundleInvocationResult(int ExitCode, TimeSpan Duration, string StdOut, string StdErr, bool TimedOut);
+public sealed record BundleInvocationResult(int ExitCode, TimeSpan Duration, string StdOut, string StdErr, bool TimedOut)
+{
+    /// <summary>The bundle was started and then killed because the fan-out was cancelled (by the caller or by fail-fast).</summary>
+    public bool Cancelled { get; init; }
+
+    /// <summary>Why part of a killed bundle's process tree may still be running. Null when it is all gone.</summary>
+    internal string? StopFailure { get; init; }
+}
 
 internal sealed class ProcessBundleInvoker : IBundleInvoker
 {
+    private readonly TimeProvider _time;
+    private readonly TimeSpan _stopLimit;
+
+    /// <param name="time">Clock of the per-target timeout.</param>
+    /// <param name="stopLimit">How long to wait for a killed process tree to be gone before reporting that it is not.</param>
+    internal ProcessBundleInvoker(TimeProvider? time = null, TimeSpan? stopLimit = null)
+    {
+        _time = time ?? TimeProvider.System;
+        _stopLimit = stopLimit ?? TimeSpan.FromSeconds(30);
+    }
+
     public async Task<BundleInvocationResult> InvokeAsync(string bundlePath, MigrationTarget target, bool verbose, TimeSpan timeout, CancellationToken ct)
     {
         var psi = new ProcessStartInfo
@@ -208,27 +244,82 @@ internal sealed class ProcessBundleInvoker : IBundleInvoker
         proc.BeginOutputReadLine();
         proc.BeginErrorReadLine();
 
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(timeout);
-        var timedOut = false;
+        using var timeoutCts = new CancellationTokenSource(timeout, _time);
+        using var stopCts = CancellationTokenSource.CreateLinkedTokenSource(ct, timeoutCts.Token);
+        var killed = false;
+        var cancelled = false;
+        string? stopFailure = null;
         try
         {
-            await proc.WaitForExitAsync(timeoutCts.Token).ConfigureAwait(false);
+            await proc.WaitForExitAsync(stopCts.Token).ConfigureAwait(false);
         }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        catch (OperationCanceledException)
         {
-            timedOut = true;
-            try { proc.Kill(entireProcessTree: true); } catch { /* best-effort */ }
-            await proc.WaitForExitAsync(CancellationToken.None).ConfigureAwait(false);
+            // Only the wait has ended. Whatever ended it (timeout, caller, fail-fast), the bundle is still at work on
+            // the database until it is killed.
+            cancelled = ct.IsCancellationRequested;
+            (killed, stopFailure) = await StopAsync(proc).ConfigureAwait(false);
         }
         sw.Stop();
 
         return new BundleInvocationResult(
-            ExitCode: timedOut ? -1 : proc.ExitCode,
+            ExitCode: killed ? -1 : proc.ExitCode,
             Duration: sw.Elapsed,
-            StdOut: stdOut.ToString(),
-            StdErr: stdErr.ToString(),
-            TimedOut: timedOut);
+            StdOut: Text(stdOut),
+            StdErr: Text(stdErr),
+            TimedOut: killed && !cancelled)
+        {
+            Cancelled = killed && cancelled,
+            StopFailure = stopFailure,
+        };
+    }
+
+    // The readers can still be appending when part of the tree outlived the kill.
+    private static string Text(StringBuilder output) { lock (output) return output.ToString(); }
+
+    /// <summary>
+    /// Kills the bundle with everything it started, and returns once that is gone: the bundle has exited and its output
+    /// has ended, which it does only when no descendant holds it any more. <c>Killed</c> is false when the bundle had
+    /// finished by itself, so that a migration that completed is reported as what it is.
+    /// </summary>
+    private async Task<(bool Killed, string? Failure)> StopAsync(Process proc)
+    {
+        if (proc.HasExited) return (false, await WaitUntilGoneAsync(proc).ConfigureAwait(false));
+
+        string? failure = null;
+        try
+        {
+            proc.Kill(entireProcessTree: true);
+        }
+        catch (InvalidOperationException)
+        {
+            // It exited between the check and the kill.
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or AggregateException)
+        {
+            failure = ex.Message;
+        }
+
+        var leftover = await WaitUntilGoneAsync(proc).ConfigureAwait(false);
+        // A killed process never exits 0, so 0 means it finished just before the kill.
+        var killed = !proc.HasExited || proc.ExitCode != 0;
+        return (killed, leftover ?? failure);
+    }
+
+    private async Task<string?> WaitUntilGoneAsync(Process proc)
+    {
+        using var limit = new CancellationTokenSource(_stopLimit);
+        try
+        {
+            await proc.WaitForExitAsync(limit.Token).ConfigureAwait(false);
+            return null;
+        }
+        catch (OperationCanceledException)
+        {
+            return proc.HasExited
+                ? "a process that the bundle started still holds its output."
+                : FormattableString.Invariant($"process {proc.Id} has not exited.");
+        }
     }
 }
 
@@ -313,24 +404,17 @@ public static class EFCoreMigrationFanout
 
                 if (failFastCts.IsCancellationRequested)
                 {
-                    results[i] = new MigrationTargetResult(target, MigrationOutcome.Skipped, 0, TimeSpan.Zero, 0, "", "", "Skipped after fail-fast tripped.");
+                    results[i] = Skipped(target, ct);
                     continue;
                 }
 
-                try
-                {
-                    var result = await RunOneAsync(invoker, bundlePath, target, options, failFastCts.Token).ConfigureAwait(false);
-                    results[i] = result;
-                    options.ProgressWriter?.WriteLine($"  [{target.Name}] {result.Outcome} ({result.Duration.TotalSeconds:0.0}s, exit={result.ExitCode}, attempts={result.Attempts})");
+                var result = await RunOneAsync(invoker, bundlePath, target, options, failFastCts.Token, ct).ConfigureAwait(false);
+                results[i] = result;
+                options.ProgressWriter?.WriteLine($"  [{target.Name}] {result.Outcome} ({result.Duration.TotalSeconds:0.0}s, exit={result.ExitCode}, attempts={result.Attempts})");
 
-                    if (!result.IsSuccess && options.Mode == FanoutMode.FailFast)
-                    {
-                        failFastCts.Cancel();
-                    }
-                }
-                catch (OperationCanceledException)
+                if (!result.IsSuccess && options.Mode == FanoutMode.FailFast)
                 {
-                    results[i] = new MigrationTargetResult(target, MigrationOutcome.Skipped, 0, TimeSpan.Zero, 0, "", "", "Cancelled.");
+                    failFastCts.Cancel();
                 }
             }
         }
@@ -354,7 +438,7 @@ public static class EFCoreMigrationFanout
                 {
                     if (failFastCts.IsCancellationRequested)
                     {
-                        results[index] = new MigrationTargetResult(target, MigrationOutcome.Skipped, ExitCode: 0, Duration: TimeSpan.Zero, Attempts: 0, StdOut: "", StdErr: "", FailureReason: "Skipped after fail-fast tripped.");
+                        results[index] = Skipped(target, ct);
                         return;
                     }
 
@@ -363,10 +447,10 @@ public static class EFCoreMigrationFanout
                     {
                         if (failFastCts.IsCancellationRequested)
                         {
-                            results[index] = new MigrationTargetResult(target, MigrationOutcome.Skipped, 0, TimeSpan.Zero, 0, "", "", "Skipped after fail-fast tripped.");
+                            results[index] = Skipped(target, ct);
                             return;
                         }
-                        var result = await RunOneAsync(invoker, bundlePath, target, options, failFastCts.Token).ConfigureAwait(false);
+                        var result = await RunOneAsync(invoker, bundlePath, target, options, failFastCts.Token, ct).ConfigureAwait(false);
                         results[index] = result;
                         options.ProgressWriter?.WriteLine($"  [{target.Name}] {result.Outcome} ({result.Duration.TotalSeconds:0.0}s, exit={result.ExitCode}, attempts={result.Attempts})");
 
@@ -391,27 +475,63 @@ public static class EFCoreMigrationFanout
             {
                 // Both flavors of cancellation (caller's ct OR fail-fast) end the fan-out early.
                 // Either way we want the partial result — that's the SaaS observability story.
-                // Targets that never finished get backfilled below as Skipped.
+                // A target that was running has recorded its own result; those that never started get backfilled below.
             }
         }
 
-        // Backfill any tasks that were cancelled before they recorded a result.
+        // Backfill the targets that were cancelled before they started.
         for (var i = 0; i < results.Length; i++)
         {
             if (results[i] is null)
-                results[i] = new MigrationTargetResult(targets[i], MigrationOutcome.Skipped, 0, TimeSpan.Zero, 0, "", "", "Skipped after fail-fast tripped.");
+                results[i] = Skipped(targets[i], ct);
         }
 
         totalSw.Stop();
         return new MigrationFanoutResult(results.Select(r => r!).ToList(), totalSw.Elapsed);
     }
 
+    private static MigrationTargetResult Skipped(MigrationTarget target, CancellationToken callerCt) =>
+        new(target, MigrationOutcome.Skipped, 0, TimeSpan.Zero, 0, "", "",
+            callerCt.IsCancellationRequested ? "Skipped: the caller cancelled before it started." : "Skipped after fail-fast tripped.");
+
+    /// <summary>The result of a target whose bundle was running when the fan-out was cancelled.</summary>
+    private static MigrationTargetResult Cancelled(
+        MigrationTarget target, TimeSpan duration, int attempts, BundleInvocationResult? last, CancellationToken callerCt)
+    {
+        var why = callerCt.IsCancellationRequested ? "the caller cancelled" : "fail-fast tripped on another target";
+        return new MigrationTargetResult(target, MigrationOutcome.Cancelled, -1, duration, attempts, last?.StdOut ?? "", last?.StdErr ?? "",
+            $"Killed while running, because {why}. Some of its migrations may have been applied.{StopFailureNote(last)}");
+    }
+
+    private static string StopFailureNote(BundleInvocationResult? last) =>
+        last?.StopFailure is { } failure ? $" The bundle may still be running: {failure}" : "";
+
+    /// <summary>Waits before the next attempt. False when the fan-out was cancelled in the meantime: the last attempt's result stands.</summary>
+    private static async Task<bool> WaitForRetryAsync(TimeSpan delay, CancellationToken ct)
+    {
+        try
+        {
+            await Task.Delay(delay, ct).ConfigureAwait(false);
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Runs one target to its result. Cancellation does not leave it as an exception: once started, a target always
+    /// says what became of it. <paramref name="ct"/> is cancelled by the caller or by fail-fast,
+    /// <paramref name="callerCt"/> by the caller only, which tells the two apart in the result.
+    /// </summary>
     private static async Task<MigrationTargetResult> RunOneAsync(
         IBundleInvoker invoker,
         string bundlePath,
         MigrationTarget target,
         MigrationFanoutOptions options,
-        CancellationToken ct)
+        CancellationToken ct,
+        CancellationToken callerCt)
     {
         var attempts = 0;
         BundleInvocationResult? last = null;
@@ -428,7 +548,7 @@ public static class EFCoreMigrationFanout
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
-                return new MigrationTargetResult(target, MigrationOutcome.Skipped, 0, totalDuration, attempts, last?.StdOut ?? "", last?.StdErr ?? "", "Cancelled.");
+                return Cancelled(target, totalDuration, attempts, last, callerCt);
             }
             catch (Exception ex)
             {
@@ -436,14 +556,18 @@ public static class EFCoreMigrationFanout
                 last = null;
             }
 
+            if (last is { Cancelled: true })
+                return Cancelled(target, totalDuration, attempts, last, callerCt);
+
             if (last is { TimedOut: true })
             {
-                if (attempts <= options.MaxRetries && !ct.IsCancellationRequested)
+                // Never a second bundle against a database that the first one may still be working on.
+                if (last.StopFailure is null && attempts <= options.MaxRetries && !ct.IsCancellationRequested
+                    && await WaitForRetryAsync(options.RetryDelay, ct).ConfigureAwait(false))
                 {
-                    await Task.Delay(options.RetryDelay, ct).ConfigureAwait(false);
                     continue;
                 }
-                return new MigrationTargetResult(target, MigrationOutcome.TimedOut, last.ExitCode, totalDuration, attempts, last.StdOut, last.StdErr, $"Timed out after {options.PerTargetTimeout}.");
+                return new MigrationTargetResult(target, MigrationOutcome.TimedOut, last.ExitCode, totalDuration, attempts, last.StdOut, last.StdErr, $"Timed out after {options.PerTargetTimeout}.{StopFailureNote(last)}");
             }
 
             if (last is { ExitCode: 0 })
@@ -452,9 +576,9 @@ public static class EFCoreMigrationFanout
             // Failure path — possibly retry.
             var exitCode = last?.ExitCode ?? -1;
             var stdErr = last?.StdErr ?? lastException?.Message ?? "";
-            if (attempts <= options.MaxRetries && options.ShouldRetry(exitCode, stdErr) && !ct.IsCancellationRequested)
+            if (attempts <= options.MaxRetries && options.ShouldRetry(exitCode, stdErr) && !ct.IsCancellationRequested
+                && await WaitForRetryAsync(options.RetryDelay, ct).ConfigureAwait(false))
             {
-                await Task.Delay(options.RetryDelay, ct).ConfigureAwait(false);
                 continue;
             }
             var reason = lastException is not null ? $"Invoker threw: {lastException.Message}" : $"Bundle exited {exitCode}.";
