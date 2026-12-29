@@ -341,20 +341,104 @@ public sealed class MigrationFanoutTests
     }
 
     [Fact]
-    public async Task Cancellation_Returns_Partial_Result_With_Skipped_Entries()
+    public async Task Cancellation_Returns_Partial_Result_With_Cancelled_And_Skipped_Entries()
     {
         // External cancellation returns the partial result rather than throwing — the SaaS
         // observability story is "show me what completed and what didn't", and OperationCancelled
-        // would hide that. Targets that hadn't started (or were mid-flight when cancellation
-        // arrived) are marked Skipped.
-        var invoker = new ScriptedInvoker(new()) { StepDelay = TimeSpan.FromSeconds(2) };
+        // would hide that. The target that was running is Cancelled; those that had not started are Skipped.
+        using var cts = new CancellationTokenSource();
+        var invoker = new CallbackInvoker(async (_, ct) =>
+        {
+            await cts.CancelAsync();
+            ct.ThrowIfCancellationRequested();
+            throw new InvalidOperationException("not cancelled");
+        });
         var targets = Enumerable.Range(0, 5).Select(i => T($"t{i}")).ToArray();
-        var cts = new CancellationTokenSource();
-        cts.CancelAfter(TimeSpan.FromMilliseconds(50));
         var result = await EFCoreMigrationFanout.RunAsync("bundle.exe", targets, invoker, o => o.SetConcurrency(1), cts.Token);
+
+        Assert.Equal(MigrationOutcome.Cancelled, result.PerTarget[0].Outcome);
+        Assert.Equal(1, result.PerTarget[0].Attempts);
+        Assert.All(result.PerTarget.Skip(1), r =>
+        {
+            Assert.Equal(MigrationOutcome.Skipped, r.Outcome);
+            Assert.Equal(0, r.Attempts);
+            Assert.Contains("the caller cancelled", r.FailureReason);
+        });
         Assert.Equal(5, result.PerTarget.Count);
-        Assert.True(result.SkippedCount > 0, $"Expected at least one Skipped entry; got {result.SkippedCount}.");
-        Assert.True(result.SucceededCount < 5, "Expected cancellation to prevent some targets from succeeding.");
+        Assert.Equal((1, 4), (result.CancelledCount, result.SkippedCount));
+        Assert.False(result.AnyFailures);
+    }
+
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(1, true)]
+    [InlineData(2, false)]
+    [InlineData(2, true)]
+    public async Task Cancelled_While_Waiting_To_Retry_A_Target_Keeps_The_Result_Of_The_Attempt_That_Ran(int concurrency, bool timedOut)
+    {
+        // The delay is an hour, so the fan-out can only end by the cancellation, which comes while it waits (or, on a
+        // very slow machine, just before that: the result is the same).
+        using var cts = new CancellationTokenSource();
+        var attempt = new BundleInvocationResult(timedOut ? -1 : 7, TimeSpan.FromSeconds(1), "out", "deadlock", timedOut);
+        var ran = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var invoker = new CallbackInvoker((_, _) => { ran.SetResult(); return Task.FromResult(attempt); });
+        var run = EFCoreMigrationFanout.RunAsync("bundle.exe", new[] { T("t") }, invoker,
+            o => o.SetConcurrency(concurrency).SetRetries(3, TimeSpan.FromHours(1)), cts.Token);
+        await ran.Task;
+        await cts.CancelAsync();
+        var result = await run.WaitAsync(TimeSpan.FromSeconds(180));
+
+        var r = Assert.Single(result.PerTarget);
+        Assert.Equal(timedOut ? MigrationOutcome.TimedOut : MigrationOutcome.Failed, r.Outcome);
+        Assert.Equal((attempt.ExitCode, 1, "out", "deadlock"), (r.ExitCode, r.Attempts, r.StdOut, r.StdErr));
+        Assert.True(result.AnyFailures);
+    }
+
+    [Fact]
+    public async Task A_Timed_Out_Bundle_That_Could_Not_Be_Stopped_Is_Not_Started_Again()
+    {
+        var calls = 0;
+        var invoker = new CallbackInvoker((_, _) =>
+        {
+            calls++;
+            return Task.FromResult(new BundleInvocationResult(-1, TimeSpan.Zero, "", "", true) { StopFailure = "process 1 has not exited." });
+        });
+        var result = await EFCoreMigrationFanout.RunAsync("bundle.exe", new[] { T("t") }, invoker,
+            o => o.SetRetries(3, TimeSpan.Zero), CancellationToken.None);
+
+        var r = Assert.Single(result.PerTarget);
+        Assert.Equal(1, calls);
+        Assert.Equal(MigrationOutcome.TimedOut, r.Outcome);
+        Assert.Contains("may still be running: process 1 has not exited.", r.FailureReason);
+    }
+
+    [Fact]
+    public void Exception_Message_Names_The_Targets_That_Were_Killed_While_Running()
+    {
+        MigrationTargetResult R(string name, MigrationOutcome o) => new(T(name), o, 0, TimeSpan.Zero, 1, "", "", null);
+        var failed = R("a", MigrationOutcome.Failed);
+
+        Assert.Equal("Migration fan-out had 1 failure(s): a(Failed); 2 killed while running: b, c",
+            new MigrationFanoutException(new MigrationFanoutResult(
+                new[] { failed, R("b", MigrationOutcome.Cancelled), R("c", MigrationOutcome.Cancelled), R("d", MigrationOutcome.Skipped) }, TimeSpan.Zero)).Message);
+        Assert.Equal("Migration fan-out had 1 failure(s): a(Failed)",
+            new MigrationFanoutException(new MigrationFanoutResult(new[] { failed, R("d", MigrationOutcome.Skipped) }, TimeSpan.Zero)).Message);
+    }
+
+    [Fact]
+    public void Outcome_Values_That_Were_There_Keep_Their_Numbers()
+    {
+        Assert.Equal([0, 1, 2, 3, 4], new[]
+        {
+            (int)MigrationOutcome.Succeeded, (int)MigrationOutcome.Failed, (int)MigrationOutcome.TimedOut,
+            (int)MigrationOutcome.Skipped, (int)MigrationOutcome.Cancelled,
+        });
+    }
+
+    private sealed class CallbackInvoker(Func<MigrationTarget, CancellationToken, Task<BundleInvocationResult>> invoke) : IBundleInvoker
+    {
+        public Task<BundleInvocationResult> InvokeAsync(string bundlePath, MigrationTarget target, bool verbose, TimeSpan timeout, CancellationToken ct)
+            => invoke(target, ct);
     }
 
     [Fact]

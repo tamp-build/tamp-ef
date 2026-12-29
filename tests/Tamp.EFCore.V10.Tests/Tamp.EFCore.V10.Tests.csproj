@@ -17,6 +17,8 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\Tamp.EFCore.V10\Tamp.EFCore.V10.csproj" />
+    <!-- Copied next to the tests with its executable, which plays the efbundle. -->
+    <ProjectReference Include="..\BundleStandIn\BundleStandIn.csproj" />
   </ItemGroup>
 
 </Project>

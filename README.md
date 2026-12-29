@@ -157,7 +157,7 @@ Target BuildBundle => _ => _.Executes(() =>
 
 Target ApplyMigrations => _ => _
     .DependsOn(nameof(BuildBundle))
-    .Executes(async () =>
+    .Executes(async ct =>   // cancelled on Ctrl+C / SIGTERM
     {
         var targets = LoadTenantsFromControlPlane()
             .Select(t => new MigrationTarget(
@@ -176,7 +176,8 @@ Target ApplyMigrations => _ => _
                 .SetShouldRetry((exit, stderr) =>
                     stderr.Contains("deadlock", StringComparison.OrdinalIgnoreCase) ||
                     stderr.Contains("could not connect", StringComparison.OrdinalIgnoreCase))
-                .SetProgressWriter(Console.Out));
+                .SetProgressWriter(Console.Out),
+            ct);
 
         Console.WriteLine($"Done: {result.SucceededCount}/{result.PerTarget.Count} in {result.TotalDuration}");
     });
@@ -272,13 +273,24 @@ in favour of whatever its config resolved.
 
 **8. Cancellation returns the partial result.** A cancelled CT does
 NOT throw `OperationCanceledException`; it returns the
-`MigrationFanoutResult` populated with whatever finished plus
-`Skipped` entries for targets that didn't. This is deliberate — the
-SaaS observability story is "show me what completed and what
-didn't," and `OperationCancelled` would hide that. If you want
-fail-fast behavior, use `FanoutMode.FailFast`; if you want a hard
-exception on cancel, check `result.SkippedCount > 0` and throw
-yourself.
+`MigrationFanoutResult` populated with whatever finished, plus an
+entry for every target that didn't:
+
+| Outcome | The bundle | The database |
+|---|---|---|
+| `Skipped` | was never started | was not touched |
+| `Cancelled` | was running, and was killed with everything it had started | may have some of its pending migrations applied |
+
+This is deliberate — the SaaS observability story is "show me what
+completed and what didn't," and `OperationCancelled` would hide that.
+`FanoutMode.FailFast` at a concurrency above 1 ends the bundles that
+are running in the same way. The fan-out returns when they are gone;
+one that could not be stopped is named in `FailureReason`. To complete
+a `Cancelled` target, run the bundle again.
+
+Neither outcome counts as a failure (`AnyFailures`). If you want a hard
+exception on cancel, check
+`result.SkippedCount + result.CancelledCount > 0` and throw yourself.
 
 **9. Capture the result for observability.** Serialise
 `MigrationFanoutResult` as JSON for log aggregation. Fields like

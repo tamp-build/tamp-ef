@@ -6,6 +6,34 @@ The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-28 - a cancelled fan-out ends its bundles and says so
+
+`Tamp.EFCore.V10` only. `V8` and `V9` have no fan-out; they are released with the same content as before.
+
+### Fixed
+
+- **A cancelled or failed-fast fan-out left its bundles running and reported their targets as `Skipped`** (#19). Only the per-target timeout killed a bundle. When the caller's token was cancelled, or a target failed under `FailFast` at a concurrency above 1, the fan-out stopped waiting for the other bundles and returned; they went on applying migrations, and the report said those databases had not been touched. `EFCoreMigrationFanout.RunAsync`, `RunAndThrowOnFailureAsync` and `MigrationBundlePlan.ForEachTenantAsync` were all affected.
+
+  The bundle is now killed with everything it started, in all three cases, and the fan-out returns after it is gone. A bundle that finished by itself just before the kill is reported with its own result.
+
+- **A bundle that could not be stopped no longer hangs the fan-out.** After a timeout it waited without a limit for the killed process. It now waits 30 seconds, says in `FailureReason` what may still be running, and does not start another attempt against that database.
+
+- **A target that was waiting for its next attempt when the fan-out was cancelled was reported as `Skipped` with 0 attempts** (the first point of #25). It keeps the result of the attempt that ran: `Failed` or `TimedOut`, with exit code, output and attempt count.
+
+### Added
+
+- `MigrationOutcome.Cancelled`: the bundle was running and was killed. Some of its migrations may have been applied. `Skipped` now always means that the target never ran.
+- `MigrationFanoutResult.CancelledCount`, and `BundleInvocationResult.Cancelled`.
+- The message of `MigrationFanoutException` names the targets that were killed while running.
+
+### After upgrading
+
+- **If you use `SkippedCount > 0` to notice a cancelled fan-out, change it to `SkippedCount + CancelledCount > 0`.** Targets that were running are no longer in `SkippedCount`.
+- A `switch` over `MigrationOutcome` needs a case for `Cancelled`. The value is new at the end, so the existing numbers stay. A `switch` expression without a default arm throws on it.
+- `AnyFailures` and `Failures` do not include cancelled targets, as they did not include them before.
+- Databases of targets that an earlier version reported as `Skipped` after a cancellation or fail-fast may have been migrated, wholly or in part. Running the bundle again is safe; it applies what is missing.
+- To have Ctrl+C end the bundles, pass the build's token: `.Executes(async ct => ... RunAsync(..., ct))`.
+
 ## [0.5.1] - 2026-12-25 - built against Tamp 1.21.2
 
 ### Changed
